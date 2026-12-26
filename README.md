@@ -43,8 +43,8 @@ user = "anon"                   # live session user
 ```
 
 Optional `overlay_dir` (copied over the rootfs) and `post_rootfs_hook` (run in the rootfs chroot) are
-relative to the profile. Examples are in `examples/`. The `voidlab` preset needs `VESSEL_VOIDLAB_REPO`: the
-`repo/` directory of a local [voidlab-testing](https://github.com/mendescotta/voidlab-testing) checkout, or a repository URL.
+relative to the profile. Examples are in `examples/`. The `voidlab` preset needs `VESSEL_VOIDLAB_REPO`: a local
+folder or a URL with that XBPS repository. It is not public, so you need your own with the same packages.
 There is no default, because the build installs with `-y`, which imports a remote repository's signing key
 without asking: only point it at a URL whose key you trust. `WORK` and `OUT` override the script's scratch and
 output folders.
