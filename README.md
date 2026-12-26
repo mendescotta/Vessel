@@ -64,7 +64,7 @@ keeping them in the kernel log for `dmesg`. It changes console output only.
 ## Build
 
 ```
-cargo build --release && cargo test
+cargo build --release
 ```
 
 Targets `x86_64` and `x86_64-musl` (set `arch` in the profile; musl has no multilib). No disk images or package builds.

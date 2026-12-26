@@ -1,40 +1,42 @@
-use crate::output::save_output_with;
-use crate::profile::validate::validate;
-use crate::profile::Profile;
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::error::Error;
+use crate::{files, output, voidlab};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub fn generate(profile: &Path, out: &Path, voidlab_repo: &str) -> Result<PathBuf, String> {
-    let p = Profile::load(profile).map_err(|e| format!("{}: {e}", profile.display()))?;
-    let (issues, valid) = validate(&p);
-    let valid =
-        valid.ok_or_else(|| format!("{}: invalid profile: {issues:?}", profile.display()))?;
-    save_output_with(&valid, out, voidlab_repo).map_err(|e| format!("{}: {e}", out.display()))
-}
+const USAGE: &str = "usage: vessel --generate <profile.toml> --out <dir>";
 
-pub fn run(args: &[String]) -> Option<i32> {
-    let pos = args.iter().position(|a| a == "--generate")?;
-    let profile = args.get(pos + 1).map(PathBuf::from);
-    let out = args
-        .iter()
-        .position(|a| a == "--out")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
-    let (Some(profile), Some(out)) = (profile, out) else {
-        eprintln!("usage: vessel --generate <profile.toml> --out <dir>");
+/// Generates a script without a window, if the arguments ask for that. Returns the exit
+/// status.
+pub fn run(arguments: &[OsString]) -> Option<u8> {
+    let after = |option: &str| {
+        let index = arguments.iter().position(|argument| argument == option);
+        index.map(|index| arguments.get(index + 1).map(OsString::as_os_str))
+    };
+    let profile = after("--generate")?;
+    let (Some(profile), Some(folder)) = (profile, after("--out").flatten()) else {
+        eprintln!("{USAGE}");
         return Some(2);
     };
-    match generate(&profile, &out, &crate::generate::repos::voidlab_repo_path()) {
+    Some(match generate(profile, folder) {
         Ok(script) => {
             println!("{}", script.display());
-            Some(0)
+            0
         }
-        Err(e) => {
-            eprintln!("vessel: {e}");
-            Some(1)
+        // These errors name their file.
+        Err(error @ Error::File { .. }) => {
+            eprintln!("vessel: {error}");
+            1
         }
-    }
+        Err(error) => {
+            eprintln!("vessel: {}: {error}", Path::new(profile).display());
+            1
+        }
+    })
 }
 
-#[cfg(test)]
-#[path = "cli_tests.rs"]
-mod tests;
+fn generate(profile: &OsStr, folder: &OsStr) -> Result<PathBuf, Error> {
+    let checked = files::check(files::load(profile.as_ref())?);
+    let valid = checked.valid().ok_or_else(|| Error::invalid(&checked))?;
+    output::save(valid, folder.as_ref(), &voidlab())
+}

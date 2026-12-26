@@ -1,114 +1,146 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{issues, new_group, new_page};
+use crate::editor::Editor;
+use crate::ui::rows::{Choice, bind_text, choice_row, switch_row, text_row};
 use adw::prelude::*;
+use gtk::glib;
+use std::rc::Rc;
+use vessel_core::check::Field;
+use vessel_core::contents::base_packages;
+use vessel_core::option::{Arch, Init};
+use vessel_core::profile::Profile;
 
-use super::{enum_row, issues_group, page, stack, text_row};
-use crate::profile::{Arch, RepoPreset};
-use crate::ui::state::{self, Change, Shared};
+const FIELDS: &[Field] = &[Field::Name, Field::Kernel, Field::Live, Field::Repositories];
 
-pub fn build(s: &Shared) -> gtk::Widget {
-    let page = page("System", "The base system: which init and core userland it ships, and how the live session identifies itself.");
-    page.add(&issues_group(
-        s,
-        &["name", "arch", "kernel", "live", "repos"],
-    ));
-    page.add(&stack::group(s));
-
-    let base = adw::PreferencesGroup::builder().title("Base").build();
-    base.add(&text_row(
-        s,
-        "Profile name",
-        |p| p.name.clone(),
-        |p, v| p.name = v,
-    ));
-    base.add(&text_row(
-        s,
-        "Kernel package",
-        |p| p.kernel.clone(),
-        |p, v| p.kernel = v,
-    ));
-    let arch = enum_row(
-        s,
-        "C library",
-        Arch::ALL,
-        Arch::label,
-        |p| p.arch,
-        |p, arch| {
-            p.arch = arch;
-            if arch == Arch::X86_64Musl {
-                p.repos.presets.retain(|r| *r != RepoPreset::Multilib);
-            }
-        },
+pub(super) fn build(editor: &Rc<Editor>) -> adw::PreferencesPage {
+    let page = new_page(
+        "System",
+        "The base system: which init and core userland it ships, and how the live session \
+         identifies itself.",
     );
-    arch.set_subtitle("glibc supports multilib; musl does not");
-    base.add(&arch);
-    page.add(&base);
+    page.add(&issues(editor, FIELDS));
+    page.add(&components(editor));
+    page.add(&base(editor));
+    page.add(&live(editor));
+    page
+}
 
-    let live = adw::PreferencesGroup::builder()
-        .title("Live session")
-        .description("The live user and root default to password voidlinux. A custom root password is stored in the profile and build script with owner-only permissions.")
+fn components(editor: &Rc<Editor>) -> adw::PreferencesGroup {
+    let group = new_group(
+        "Base system",
+        "Choose the init and which packages may be added to the ISO.",
+    );
+    let init = Choice {
+        all: Init::ALL,
+        label: Init::label,
+        get: |profile| profile.init,
+        set: Profile::set_init,
+    };
+    group.add(&choice_row(editor, "Init system", &init));
+    let userland = adw::ActionRow::builder().title("Core userland").build();
+    group.add(&userland);
+    let vanilla = switch_row(
+        editor,
+        "Vanilla package set",
+        |profile| profile.vanilla,
+        Profile::set_vanilla,
+    );
+    vanilla.set_subtitle(
+        "Runit: official Void console image. Dinit: required boot packages only; no Caerus, \
+         Voyage or voidhw.",
+    );
+    group.add(&vanilla);
+    let required = adw::ActionRow::builder()
+        .title("Required base packages")
+        .use_markup(false)
+        .subtitle_selectable(true)
         .build();
-    live.add(&text_row(
-        s,
-        "Hostname",
-        |p| p.live.hostname.clone(),
-        |p, v| p.live.hostname = v,
+    group.add(&required);
+    editor.follow(glib::clone!(
+        #[weak]
+        required,
+        #[weak]
+        userland,
+        move |checked, _| {
+            let profile = checked.profile();
+            userland.set_subtitle(profile.userland.label());
+            required.set_subtitle(&base_packages(profile).join(", "));
+        }
     ));
-    live.add(&text_row(
-        s,
+    group
+}
+
+fn base(editor: &Rc<Editor>) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title("Base").build();
+    group.add(&text_row(
+        editor,
+        "Profile name",
+        |profile| &profile.name,
+        |profile, name| profile.name = name,
+    ));
+    group.add(&text_row(
+        editor,
+        "Kernel package",
+        |profile| &profile.kernel,
+        |profile, kernel| profile.kernel = kernel,
+    ));
+    let arch = Choice {
+        all: Arch::ALL,
+        label: Arch::label,
+        get: |profile| profile.arch,
+        set: Profile::set_arch,
+    };
+    let arch = choice_row(editor, "C library", &arch);
+    arch.set_subtitle("glibc supports multilib; musl does not");
+    group.add(&arch);
+    group
+}
+
+fn live(editor: &Rc<Editor>) -> adw::PreferencesGroup {
+    let group = new_group(
+        "Live session",
+        "The live user and root default to password voidlinux. A custom root password is stored \
+         in the profile and build script with owner-only permissions.",
+    );
+    group.add(&text_row(
+        editor,
+        "Hostname",
+        |profile| &profile.live.hostname,
+        |profile, hostname| profile.live.hostname = hostname,
+    ));
+    group.add(&text_row(
+        editor,
         "Live user",
-        |p| p.live.user.clone(),
-        |p, v| p.live.user = v,
+        |profile| &profile.live.user,
+        |profile, user| profile.live.user = user,
     ));
     let password = adw::PasswordEntryRow::builder()
         .title("Root password (optional)")
-        .text(
-            s.borrow()
-                .profile
-                .live
-                .root_password
-                .as_deref()
-                .unwrap_or(""),
-        )
         .build();
-    {
-        let s = s.clone();
-        password.connect_changed(move |row| {
-            let value = row.text().to_string();
-            state::update(&s, |p| {
-                p.live.root_password = (!value.is_empty()).then_some(value)
-            });
-        });
-    }
-    {
-        let password = password.clone();
-        state::on_change(s, move |p, _, change| {
-            if change == Change::Replace {
-                let value = p.live.root_password.as_deref().unwrap_or("");
-                if password.text() != value {
-                    password.set_text(value);
-                }
-            }
-        });
-    }
-    live.add(&password);
-    live.add(&text_row(
-        s,
+    bind_text(
+        editor,
+        &password,
+        |profile| profile.live.root_password.as_deref().unwrap_or_default(),
+        |profile, text| profile.live.root_password = (!text.is_empty()).then_some(text),
+    );
+    group.add(&password);
+    group.add(&text_row(
+        editor,
         "Locale",
-        |p| p.live.locale.clone(),
-        |p, v| p.live.locale = v,
+        |profile| &profile.live.locale,
+        |profile, locale| profile.live.locale = locale,
     ));
-    live.add(&text_row(
-        s,
+    group.add(&text_row(
+        editor,
         "Keymap",
-        |p| p.live.keymap.clone(),
-        |p, v| p.live.keymap = v,
+        |profile| &profile.live.keymap,
+        |profile, keymap| profile.live.keymap = keymap,
     ));
-    live.add(&text_row(
-        s,
+    group.add(&text_row(
+        editor,
         "Timezone",
-        |p| p.live.timezone.clone(),
-        |p, v| p.live.timezone = v,
+        |profile| &profile.live.timezone,
+        |profile, timezone| profile.live.timezone = timezone,
     ));
-    page.add(&live);
-
-    page.upcast()
+    group
 }

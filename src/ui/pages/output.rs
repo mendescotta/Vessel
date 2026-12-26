@@ -1,185 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::new_page;
+use crate::editor::Editor;
+use crate::error::Error;
+use crate::ui::files::{self, Kind};
+use crate::{build, output, voidlab};
+use adw::prelude::*;
+use gtk::{gio, glib};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 
-use adw::prelude::*;
-use gtk::gio;
-
-use super::page;
-use crate::backend::build_runner::{spawn_build, BuildEvent, BuildResult};
-use crate::output::save_output;
-use crate::ui::state::{self, Shared};
-
+/// Checks the folder and runs its script. The policy of polkit names this path.
 const LAUNCHER: &str = "/usr/libexec/vessel/run-build";
+/// What pkexec returns if the user is not authorized or the launcher is missing.
+const NOT_AUTHORIZED: [i32; 2] = [126, 127];
 
-pub fn build(s: &Shared) -> gtk::Widget {
-    let toasts = adw::ToastOverlay::new();
-    let page = page(
-        "Output & build",
-        "Save writes profile.toml, build.sh and its helper files to a folder you can keep, copy or run later with `sudo ./build.sh`. Build now runs it here.",
-    );
-    toasts.set_child(Some(&page));
+struct OutputPage {
+    editor: Rc<Editor>,
+    toasts: adw::ToastOverlay,
+    folder: adw::ActionRow,
+    run: gtk::Button,
+    log_group: adw::PreferencesGroup,
+    status: gtk::Label,
+    log: gtk::TextView,
+    chosen: RefCell<Option<PathBuf>>,
+    /// The folder with the script of the profile as it is now.
+    saved: RefCell<Option<PathBuf>>,
+}
 
-    let chosen: Rc<RefCell<Option<PathBuf>>> = Rc::default();
-    let outdir = {
-        let (chosen, s) = (chosen.clone(), s.clone());
-        move || -> PathBuf {
-            chosen.borrow().clone().unwrap_or_else(|| {
-                let home = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                home.join("vessel").join(&s.borrow().profile.name)
-            })
+pub(super) fn build(editor: &Rc<Editor>) -> gtk::Widget {
+    let page = Rc::new(OutputPage {
+        editor: editor.clone(),
+        toasts: adw::ToastOverlay::new(),
+        folder: adw::ActionRow::builder().title("Folder").build(),
+        run: gtk::Button::with_label("Build now"),
+        log_group: adw::PreferencesGroup::builder().title("Build log").build(),
+        status: gtk::Label::builder().xalign(0.0).build(),
+        log: gtk::TextView::builder()
+            .editable(false)
+            .monospace(true)
+            .build(),
+        chosen: RefCell::default(),
+        saved: RefCell::default(),
+    });
+    page.arrange();
+    let weak = Rc::downgrade(&page);
+    page.run.connect_clicked(move |_| {
+        if let Some(page) = weak.upgrade() {
+            page.start_build();
         }
-    };
+    });
+    let toasts = page.toasts.clone();
+    // The listener keeps the page.
+    editor.follow(move |_, _| {
+        page.show_folder();
+        page.saved.take();
+        page.run.set_sensitive(false);
+    });
+    toasts.upcast()
+}
 
-    let group = adw::PreferencesGroup::builder()
-        .title("Output folder")
-        .build();
-    let folder = adw::ActionRow::builder()
-        .title("Folder")
-        .subtitle(outdir().display().to_string())
-        .build();
-    let choose = gtk::Button::builder()
-        .label("Choose…")
-        .valign(gtk::Align::Center)
-        .build();
-    folder.add_suffix(&choose);
-    group.add(&folder);
-    page.add(&group);
-
-    let actions = adw::PreferencesGroup::new();
-    let buttons = gtk::Box::builder()
-        .spacing(12)
-        .halign(gtk::Align::Center)
-        .build();
-    let save = gtk::Button::builder()
-        .label("Save")
-        .css_classes(["pill", "suggested-action"])
-        .build();
-    let run = gtk::Button::builder()
-        .label("Build now")
-        .css_classes(["pill"])
-        .sensitive(false)
-        .build();
-    buttons.append(&save);
-    buttons.append(&run);
-    actions.add(&buttons);
-    page.add(&actions);
-
-    let log_group = adw::PreferencesGroup::builder()
-        .title("Build log")
-        .visible(false)
-        .build();
-    let status = gtk::Label::builder().xalign(0.0).build();
-    let log = gtk::TextView::builder()
-        .editable(false)
-        .monospace(true)
-        .build();
-    let scroller = gtk::ScrolledWindow::builder()
-        .min_content_height(360)
-        .child(&log)
-        .css_classes(["card"])
-        .build();
-    log_group.add(&status);
-    log_group.add(&scroller);
-    page.add(&log_group);
-
-    let saved: Rc<RefCell<Option<PathBuf>>> = Rc::default();
-
-    {
-        let (folder, s, outdir, run, saved) = (
-            folder.clone(),
-            s.clone(),
-            outdir.clone(),
-            run.clone(),
-            saved.clone(),
+impl OutputPage {
+    fn arrange(self: &Rc<Self>) {
+        let page = new_page(
+            "Output & build",
+            "Save writes profile.toml, build.sh and its helper files to a folder you can keep, \
+             copy or run later with `sudo ./build.sh`. Build now runs it here.",
         );
-        state::on_change(&s, move |_, _, _| {
-            folder.set_subtitle(&outdir().display().to_string());
-            saved.borrow_mut().take();
-            run.set_sensitive(false);
-        });
-    }
-    {
-        let (folder, chosen, outdir) = (folder.clone(), chosen.clone(), outdir.clone());
-        choose.connect_clicked(move |btn| {
-            let dialog = gtk::FileDialog::builder()
-                .title("Choose output folder")
-                .build();
-            let window = btn.root().and_downcast::<gtk::Window>();
-            let (folder, chosen, outdir) = (folder.clone(), chosen.clone(), outdir.clone());
-            dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, move |res| {
-                if let Some(path) = res.ok().and_then(|f| f.path()) {
-                    *chosen.borrow_mut() = Some(path);
-                    folder.set_subtitle(&outdir().display().to_string());
+        self.toasts.set_child(Some(&page));
+
+        let choose = gtk::Button::builder()
+            .label("Choose…")
+            .valign(gtk::Align::Center)
+            .build();
+        let weak = Rc::downgrade(self);
+        choose.connect_clicked(move |button| {
+            let weak = weak.clone();
+            files::choose("Choose output folder", &Kind::Folder, button, move |path| {
+                if let Some(page) = weak.upgrade() {
+                    page.chosen.replace(Some(path));
+                    page.show_folder();
                 }
             });
         });
-    }
-    {
-        let (s, toasts, run, saved) = (s.clone(), toasts.clone(), run.clone(), saved.clone());
+        self.folder.set_use_markup(false);
+        self.folder.add_suffix(&choose);
+        let group = adw::PreferencesGroup::builder().title("Output folder");
+        let group = group.build();
+        group.add(&self.folder);
+        page.add(&group);
+
+        let save = gtk::Button::with_label("Save");
+        save.add_css_class("suggested-action");
+        let weak = Rc::downgrade(self);
         save.connect_clicked(move |_| {
-            let dir = outdir();
-            let valid = s.borrow().valid.clone();
-            let Some(valid) = valid else {
-                toasts.add_toast(adw::Toast::new("The profile has errors; see Review."));
-                return;
-            };
-            match save_output(&valid, &dir) {
-                Ok(script) => {
-                    toasts.add_toast(adw::Toast::new(&format!("Saved {}", script.display())));
-                    *saved.borrow_mut() = Some(dir);
-                    run.set_sensitive(true);
-                }
-                Err(e) => toasts.add_toast(adw::Toast::new(&format!(
-                    "Couldn't save to {}: {e}",
-                    dir.display()
-                ))),
+            if let Some(page) = weak.upgrade() {
+                page.save();
             }
         });
-    }
-    {
-        let saved = saved.clone();
-        run.connect_clicked(move |run| {
-            let Some(dir) = saved.borrow().clone() else { return };
-            run.set_sensitive(false);
-            log_group.set_visible(true);
-            status.set_text("Building… (authentication required)");
-            log.buffer().set_text("");
+        let buttons = gtk::Box::builder()
+            .spacing(12)
+            .halign(gtk::Align::Center)
+            .build();
+        for button in [&save, &self.run] {
+            button.add_css_class("pill");
+            buttons.append(button);
+        }
+        let group = adw::PreferencesGroup::new();
+        group.add(&buttons);
+        page.add(&group);
 
-            let (tx, rx) = async_channel::unbounded::<BuildEvent>();
-            spawn_build("pkexec", &[LAUNCHER.to_string(), dir.to_string_lossy().into_owned()], move |event| {
-                let _ = tx.send_blocking(event);
-            });
-            let (status, log, run, saved) = (status.clone(), log.clone(), run.clone(), saved.clone());
-            glib::spawn_future_local(async move {
-                while let Ok(event) = rx.recv().await {
-                    match event {
-                        BuildEvent::Log(line) => {
-                            let buf = log.buffer();
-                            buf.insert(&mut buf.end_iter(), &format!("{line}\n"));
-                            let end = buf.create_mark(None, &buf.end_iter(), false);
-                            log.scroll_to_mark(&end, 0.0, false, 0.0, 1.0);
-                            buf.delete_mark(&end);
-                        }
-                        BuildEvent::Finished(result) => {
-                            status.set_text(&match result {
-                                BuildResult::Success => format!("Build finished. The ISO is in {}", dir.join("out").display()),
-                                BuildResult::Failed(126 | 127) => format!(
-                                    "Not authorized, or {LAUNCHER} isn't installed. You can run it yourself: cd {} && sudo ./build.sh",
-                                    dir.display()
-                                ),
-                                BuildResult::Failed(code) => format!("Build failed (exit {code}); see the log."),
-                            });
-                            run.set_sensitive(saved.borrow().is_some());
-                            break;
-                        }
-                    }
-                }
-            });
+        let scroller = gtk::ScrolledWindow::builder()
+            .min_content_height(360)
+            .child(&self.log)
+            .css_classes(["card"])
+            .build();
+        self.log_group.set_visible(false);
+        self.log_group.add(&self.status);
+        self.log_group.add(&scroller);
+        page.add(&self.log_group);
+    }
+
+    fn target(&self) -> PathBuf {
+        if let Some(folder) = self.chosen.borrow().as_ref() {
+            return folder.clone();
+        }
+        let current = self.editor.current();
+        let name = &current.profile().name;
+        glib::home_dir().join("vessel").join(name)
+    }
+
+    fn show_folder(&self) {
+        let folder = self.target();
+        self.folder.set_subtitle(&folder.to_string_lossy());
+    }
+
+    fn save(&self) {
+        let current = self.editor.current();
+        let Some(valid) = current.valid() else {
+            self.toast("The profile has errors; see Review.");
+            return;
+        };
+        let folder = self.target();
+        match output::save(valid, &folder, &voidlab()) {
+            Ok(script) => {
+                self.toast(&format!("Saved {}", script.display()));
+                self.saved.replace(Some(folder));
+                self.run.set_sensitive(true);
+            }
+            Err(error) => {
+                let folder = folder.display();
+                self.toast(&format!("Couldn't save to {folder}: {error}"));
+            }
+        }
+    }
+
+    fn toast(&self, text: &str) {
+        let toast = adw::Toast::builder().use_markup(false).title(text);
+        self.toasts.add_toast(toast.build());
+    }
+
+    fn start_build(self: &Rc<Self>) {
+        let Some(folder) = self.saved.borrow().clone() else {
+            return;
+        };
+        self.run.set_sensitive(false);
+        self.log_group.set_visible(true);
+        self.status.set_text("Building… (authentication required)");
+        self.log.buffer().set_text("");
+
+        let mut command = Command::new("pkexec");
+        command.arg(LAUNCHER).arg(&folder);
+        let (sender, lines) = async_channel::unbounded();
+        let build = gio::spawn_blocking(move || {
+            build::run(command, |line| {
+                // Without a window there is nobody to tell.
+                let _ = sender.send_blocking(line);
+            })
+        });
+        let page = self.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(line) = lines.recv().await {
+                page.print(&line);
+            }
+            let result = build.await.unwrap_or(Err(Error::Panic));
+            page.status.set_text(&describe(&result, &folder));
+            page.run.set_sensitive(page.saved.borrow().is_some());
         });
     }
 
-    toasts.upcast()
+    fn print(&self, line: &str) {
+        let buffer = self.log.buffer();
+        buffer.insert(&mut buffer.end_iter(), &format!("{line}\n"));
+        let end = buffer.create_mark(None, &buffer.end_iter(), false);
+        self.log.scroll_to_mark(&end, 0.0, false, 0.0, 1.0);
+        buffer.delete_mark(&end);
+    }
+}
+
+fn describe(result: &Result<(), Error>, folder: &Path) -> String {
+    match result {
+        Ok(()) => {
+            let images = folder.join("out");
+            format!("Build finished. The ISO is in {}", images.display())
+        }
+        Err(Error::Exit(Some(status))) if NOT_AUTHORIZED.contains(status) => format!(
+            "Not authorized, or {LAUNCHER} isn't installed. You can run it yourself: cd {} && \
+             sudo ./build.sh",
+            folder.display()
+        ),
+        Err(error) => format!("Build failed ({error}); see the log."),
+    }
 }

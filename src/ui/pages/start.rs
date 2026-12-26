@@ -1,87 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{Navigate, show_error};
+use crate::editor::Editor;
+use crate::ui::page::Page;
+use crate::ui::{APP_ID, files, job};
+use crate::{host, voidlab};
 use adw::prelude::*;
-use gtk::gio;
+use std::rc::Rc;
+use vessel_core::Profile;
 
-use super::{show_error, Navigate, SYSTEM};
-use crate::profile::Profile;
-use crate::snapshot::{snapshot, RealHost};
-use crate::ui::files::open_profile;
-use crate::ui::state::{self, Shared};
+const DESCRIPTION: &str = "Compose a Void Linux live ISO: pick an init, userland, bootloaders, \
+    desktops and repositories, then generate a standalone build script.";
+const SEED: &str = "Seed from this system";
 
-pub fn build(s: &Shared, nav: Navigate) -> gtk::Widget {
-    let status = adw::StatusPage::builder()
-        .icon_name("org.voidlinux.vessel")
-        .title("vessel")
-        .description("Compose a Void Linux live ISO: pick an init, userland, bootloaders, desktops and repositories, then generate a standalone build script.")
-        .build();
-
+pub(super) fn build(editor: &Rc<Editor>, navigate: &Navigate) -> adw::StatusPage {
+    let create = new_button("New profile");
+    create.add_css_class("suggested-action");
+    let open = new_button("Open profile…");
+    let seed = new_button(SEED);
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
         .halign(gtk::Align::Center)
         .build();
-    let new_btn = gtk::Button::builder()
-        .label("New profile")
-        .css_classes(["pill", "suggested-action"])
-        .build();
-    let open_btn = gtk::Button::builder()
-        .label("Open profile…")
-        .css_classes(["pill"])
-        .build();
-    let seed_btn = gtk::Button::builder()
-        .label("Seed from this system")
-        .css_classes(["pill"])
-        .build();
-    buttons.append(&new_btn);
-    buttons.append(&open_btn);
-    buttons.append(&seed_btn);
-    status.set_child(Some(&buttons));
+    for button in [&create, &open, &seed] {
+        buttons.append(button);
+    }
+    let (target, show) = (editor.clone(), navigate.clone());
+    create.connect_clicked(move |_| {
+        target.open(Profile::default(), None);
+        show(Page::System);
+    });
+    let (target, show) = (editor.clone(), navigate.clone());
+    open.connect_clicked(move |button| {
+        let show = show.clone();
+        files::open(&target, button, move || show(Page::System));
+    });
+    let (editor, navigate) = (editor.clone(), navigate.clone());
+    seed.connect_clicked(move |button| read_host(button, &editor, &navigate));
+    adw::StatusPage::builder()
+        .icon_name(APP_ID)
+        .title("vessel")
+        .description(DESCRIPTION)
+        .child(&buttons)
+        .build()
+}
 
-    {
-        let s = s.clone();
-        let nav = nav.clone();
-        new_btn.connect_clicked(move |_| {
-            state::replace(&s, Profile::new_default());
-            s.borrow_mut().profile_path = None;
-            nav(SYSTEM);
-        });
-    }
-    {
-        let s = s.clone();
-        let nav = nav.clone();
-        open_btn.connect_clicked(move |btn| {
-            let nav = nav.clone();
-            open_profile(&s, btn, move || nav(SYSTEM));
-        });
-    }
-    {
-        let s = s.clone();
-        seed_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            btn.set_label("Reading this system…");
-            let s = s.clone();
-            let nav = nav.clone();
-            let btn = btn.clone();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(|| snapshot(&RealHost)).await;
-                btn.set_sensitive(true);
-                btn.set_label("Seed from this system");
-                let Ok((profile, warnings)) = result else {
-                    show_error(
-                        &btn,
-                        "Snapshot failed",
-                        "Reading the system panicked; see the terminal output.",
-                    );
-                    return;
-                };
-                state::replace(&s, profile);
-                s.borrow_mut().profile_path = None;
-                nav(SYSTEM);
+fn read_host(button: &gtk::Button, editor: &Rc<Editor>, navigate: &Navigate) {
+    button.set_sensitive(false);
+    button.set_label("Reading this system…");
+    let (button, editor, navigate) = (button.clone(), editor.clone(), navigate.clone());
+    let read = || Ok(host::read().profile(&voidlab()));
+    job::run(read, move |result| {
+        button.set_sensitive(true);
+        button.set_label(SEED);
+        match result {
+            Ok((profile, warnings)) => {
+                editor.open(profile, None);
+                navigate(Page::System);
                 if !warnings.is_empty() {
-                    show_error(&btn, "Seeded with warnings", &warnings.join("\n"));
+                    show_error(&button, "Seeded with warnings", &warnings.join("\n"));
                 }
-            });
-        });
-    }
+            }
+            Err(error) => show_error(&button, "Snapshot failed", &error.to_string()),
+        }
+    });
+}
 
-    status.upcast()
+fn new_button(label: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("pill");
+    button
 }

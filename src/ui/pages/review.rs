@@ -1,21 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{list_issues, new_page};
+use crate::editor::Editor;
+use crate::voidlab;
 use adw::prelude::*;
+use gtk::glib;
+use std::rc::Rc;
+use vessel_core::{Checked, script};
 
-use super::{issues_group, page};
-use crate::generate::generate;
-use crate::ui::state::{self, Shared};
-
-pub fn build(s: &Shared) -> gtk::Widget {
-    let page = page(
+pub(super) fn build(editor: &Rc<Editor>) -> adw::PreferencesPage {
+    let page = new_page(
         "Review",
         "Everything that needs attention, and the build script this profile generates.",
     );
-    page.add(&issues_group(s, &[]));
-
-    let group = adw::PreferencesGroup::builder().title("build.sh").build();
+    page.add(&list_issues(editor, |_| true));
     let view = gtk::TextView::builder()
         .editable(false)
         .monospace(true)
-        .wrap_mode(gtk::WrapMode::None)
         .top_margin(8)
         .bottom_margin(8)
         .left_margin(8)
@@ -26,23 +26,25 @@ pub fn build(s: &Shared) -> gtk::Widget {
         .child(&view)
         .css_classes(["card"])
         .build();
+    let group = adw::PreferencesGroup::builder().title("build.sh").build();
     group.add(&scroller);
     page.add(&group);
+    editor.follow(glib::clone!(
+        #[weak]
+        view,
+        move |checked, _| view.buffer().set_text(&preview(checked))
+    ));
+    page
+}
 
-    let render = {
-        let view = view.clone();
-        let s = s.clone();
-        move || {
-            let text = match &s.borrow().valid {
-                Some(v) if v.get().live.root_password.is_some() =>
-                    "Script preview hidden because the profile contains a root password. Save output to inspect build.sh (owner-only permissions).".to_string(),
-                Some(v) => generate(v),
-                None => "Fix the errors above to see the generated script.".to_string(),
-            };
-            view.buffer().set_text(&text);
+fn preview(checked: &Checked) -> String {
+    match checked.valid() {
+        Some(valid) if valid.get().has_secret() => {
+            "Script preview hidden because the profile contains a root password. Save output to \
+             inspect build.sh (owner-only permissions)."
+                .into()
         }
-    };
-    render();
-    state::on_change(s, move |_, _, _| render());
-    page.upcast()
+        Some(valid) => script::generate(valid, &voidlab()),
+        None => "Fix the errors above to see the generated script.".into(),
+    }
 }
