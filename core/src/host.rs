@@ -2,7 +2,7 @@
 //! A profile for an image like a running system.
 use crate::Profile;
 use crate::contents::{required_packages, services};
-use crate::option::{Bootloader, Desktop, DisplayManager, Init, Preset};
+use crate::option::{Arch, Bootloader, Desktop, DisplayManager, Init, Preset};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,7 +39,7 @@ pub struct Host {
 
 /// The kind of a configured repository.
 enum Source {
-    Official,
+    Official(Arch),
     Preset(Preset),
     Custom,
 }
@@ -133,6 +133,7 @@ impl Host {
                 continue;
             }
             match classify(place, voidlab) {
+                Source::Official(arch) => profile.arch = arch,
                 Source::Preset(preset) if !repositories.presets.contains(&preset) => {
                     repositories.presets.push(preset);
                 }
@@ -168,8 +169,9 @@ fn classify(place: &str, voidlab: &str) -> Source {
         return Source::Custom;
     };
     match repository {
-        "" => Source::Official,
-        "/nonfree" => Source::Preset(Preset::Nonfree),
+        "" => Source::Official(Arch::X86_64),
+        "/musl" => Source::Official(Arch::X86_64Musl),
+        "/nonfree" | "/musl/nonfree" => Source::Preset(Preset::Nonfree),
         "/multilib" | "/multilib/nonfree" => Source::Preset(Preset::Multilib),
         _ => Source::Custom,
     }
