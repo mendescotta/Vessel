@@ -1,121 +1,148 @@
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The folder with the script, the profile and everything else the script needs.
+use crate::assets;
+use crate::error::Error;
+use crate::files;
+use std::fs::{self, Permissions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use vessel_core::ValidProfile;
+use vessel_core::option::Preset;
+use vessel_core::script::{self, HOOK, OVERLAY};
 
-use crate::atomic_write::write_mode;
-use crate::generate::assets::assets_for;
-use crate::generate::script::{HOOK_PATH, OVERLAY_DIR};
-use crate::generate::{generate_with, repos};
-use crate::profile::validate::ValidProfile;
+const PROFILE: &str = "profile.toml";
+const SCRIPT: &str = "build.sh";
 
-pub fn save_output(v: &ValidProfile, dir: &Path) -> io::Result<PathBuf> {
-    save_output_with(v, dir, &repos::voidlab_repo_path())
+/// Writes the folder, in place of what an earlier save has left there. Images and
+/// scratch files stay. Returns the script.
+pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<PathBuf, Error> {
+    let mut profile = valid.get().clone();
+    if profile.repos.presets.contains(&Preset::Voidlab) && voidlab.is_empty() {
+        return Err(Error::NoVoidlab);
+    }
+    create_folder(folder)?;
+    let overlay = profile.overlay_dir.as_deref().map(Path::new);
+    if let Some(source) = overlay {
+        refuse_overlay_around(folder, source)?;
+    }
+    let hook = profile.post_rootfs_hook.as_deref().map(Path::new);
+    refuse_replaced(folder, overlay, hook)?;
+    save_assets(folder)?;
+    save_overlay(overlay, &folder.join(OVERLAY))?;
+    save_hook(hook, &folder.join(HOOK))?;
+
+    // The saved profile refers to the copies.
+    profile.overlay_dir = overlay.map(|_| OVERLAY.into());
+    profile.post_rootfs_hook = hook.map(|_| HOOK.into());
+    files::save(&profile, &folder.join(PROFILE))?;
+    let path = folder.join(SCRIPT);
+    let mode = if profile.has_secret() { 0o700 } else { 0o755 };
+    files::write(&path, &script::generate(valid, voidlab), mode)?;
+    Ok(path)
 }
 
-pub fn save_output_with(v: &ValidProfile, dir: &Path, voidlab_repo: &str) -> io::Result<PathBuf> {
-    let p = v.get();
-    repos::require_voidlab_repo(p, voidlab_repo)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    fs::create_dir_all(dir)?;
-    if let Some(src) = &p.overlay_dir {
-        if let (Ok(src), Ok(out)) = (src.canonicalize(), dir.canonicalize()) {
-            if out.starts_with(&src) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("the overlay folder {} contains the output folder; pick an output folder outside it", src.display()),
-                ));
+fn refuse_overlay_around(folder: &Path, overlay: &Path) -> Result<(), Error> {
+    let overlay = overlay.canonicalize().map_err(Error::file(overlay))?;
+    let folder = folder.canonicalize().map_err(Error::file(folder))?;
+    if folder.starts_with(&overlay) {
+        return Err(Error::OverlayAround(overlay));
+    }
+    Ok(())
+}
+
+/// Saving deletes these folders first, and with them a source inside.
+fn refuse_replaced(
+    folder: &Path,
+    overlay: Option<&Path>,
+    hook: Option<&Path>,
+) -> Result<(), Error> {
+    let folder = folder.canonicalize().map_err(Error::file(folder))?;
+    let mut replaced = vec![folder.join(assets::FOLDER)];
+    let target = folder.join(OVERLAY);
+    if !overlay.is_some_and(|source| is_same(source, &target)) {
+        replaced.push(target);
+    }
+    for source in overlay.into_iter().chain(hook) {
+        let path = source.canonicalize().map_err(Error::file(source))?;
+        if replaced.iter().any(|folder| path.starts_with(folder)) {
+            return Err(Error::Replaced(path));
+        }
+    }
+    Ok(())
+}
+
+fn save_assets(folder: &Path) -> Result<(), Error> {
+    let folder = folder.join(assets::FOLDER);
+    remove(&folder)?;
+    create_folder(&folder)?;
+    for asset in assets::ALL {
+        let is_script = asset.name.ends_with(".sh");
+        let mode = if is_script { 0o755 } else { 0o644 };
+        files::write(&folder.join(asset.name), asset.text, mode)?;
+    }
+    Ok(())
+}
+
+fn save_overlay(source: Option<&Path>, target: &Path) -> Result<(), Error> {
+    match source {
+        // The profile was opened from this folder.
+        Some(source) if is_same(source, target) => Ok(()),
+        Some(source) => {
+            remove(target)?;
+            copy_folder(source, target).map_err(Error::file(source))
+        }
+        None => remove(target),
+    }
+}
+
+fn save_hook(source: Option<&Path>, target: &Path) -> Result<(), Error> {
+    match source {
+        Some(source) if is_same(source, target) => Ok(()),
+        Some(source) => {
+            if let Some(folder) = target.parent() {
+                create_folder(folder)?;
             }
+            fs::copy(source, target).map_err(Error::file(source))?;
+            let permissions = Permissions::from_mode(0o755);
+            fs::set_permissions(target, permissions).map_err(Error::file(target))
         }
+        None => remove(target),
     }
-
-    remove_path(&dir.join("vmklive"))?;
-    for asset in assets_for(p.init) {
-        let path = dir.join(asset.path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_mode(
-            &path,
-            asset.contents,
-            if asset.executable { 0o755 } else { 0o644 },
-        )?;
-    }
-
-    let mut saved = p.clone();
-    let overlay_dest = dir.join(OVERLAY_DIR);
-    match &p.overlay_dir {
-        Some(src) if !same_path(src, &overlay_dest) => {
-            remove_path(&overlay_dest)?;
-            copy_dir(src, &overlay_dest)?;
-        }
-        Some(_) => {}
-        None => remove_path(&overlay_dest)?,
-    }
-    saved.overlay_dir = p.overlay_dir.as_ref().map(|_| PathBuf::from(OVERLAY_DIR));
-
-    let hook_dest = dir.join(HOOK_PATH);
-    match &p.post_rootfs_hook {
-        Some(src) if !same_path(src, &hook_dest) => {
-            fs::create_dir_all(hook_dest.parent().expect("hook path has a parent"))?;
-            fs::copy(src, &hook_dest)?;
-            fs::set_permissions(&hook_dest, fs::Permissions::from_mode(0o755))?;
-        }
-        Some(_) => {}
-        None => remove_path(&hook_dest)?,
-    }
-    saved.post_rootfs_hook = p
-        .post_rootfs_hook
-        .as_ref()
-        .map(|_| PathBuf::from(HOOK_PATH));
-
-    let secret = p.live.root_password.is_some();
-    write_mode(
-        &dir.join("profile.toml"),
-        &saved.to_toml(),
-        if secret { 0o600 } else { 0o644 },
-    )?;
-    let script = dir.join("build.sh");
-    write_mode(
-        &script,
-        &generate_with(v, voidlab_repo),
-        if secret { 0o700 } else { 0o755 },
-    )?;
-    Ok(script)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+fn create_folder(path: &Path) -> Result<(), Error> {
+    fs::create_dir_all(path).map_err(Error::file(path))
 }
 
-fn remove_path(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+fn is_same(path: &Path, other: &Path) -> bool {
+    matches!((path.canonicalize(), other.canonicalize()), (Ok(path), Ok(other)) if path == other)
+}
+
+fn remove(path: &Path) -> Result<(), Error> {
+    let result = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    result.map_err(Error::file(path))
 }
 
-fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    fs::set_permissions(dest, fs::metadata(src)?.permissions())?;
-    for entry in fs::read_dir(src)? {
+fn copy_folder(source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    fs::set_permissions(target, fs::metadata(source)?.permissions())?;
+    for entry in fs::read_dir(source)? {
         let entry = entry?;
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
+        let (from, to) = (entry.path(), target.join(entry.file_name()));
         let kind = entry.file_type()?;
         if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            symlink(fs::read_link(&from)?, &to)?;
         } else if kind.is_dir() {
-            copy_dir(&from, &to)?;
+            copy_folder(&from, &to)?;
         } else {
             fs::copy(&from, &to)?;
         }
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "output_tests.rs"]
-mod tests;

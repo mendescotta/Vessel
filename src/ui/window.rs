@@ -1,169 +1,148 @@
-use std::cell::Cell;
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::files;
+use super::page::Page;
+use super::pages::{self, Navigate};
+use crate::editor::Editor;
+use adw::prelude::*;
+use gtk::glib;
 use std::rc::Rc;
 
-use adw::prelude::*;
+const SIZE: (i32, i32) = (1000, 720);
 
-use crate::profile::Profile;
-use crate::ui::files::{open_profile, save_profile};
-use crate::ui::pages::{self, Navigate, ORDER, REVIEW};
-use crate::ui::state::{self, Shared};
+/// The buttons that go through the pages.
+struct Navigation {
+    editor: Rc<Editor>,
+    stack: gtk::Stack,
+    back: gtk::Button,
+    next: gtk::Button,
+}
 
-pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
-    let s: Shared = state::new_shared(Profile::new_default());
+pub(super) fn open(app: &adw::Application) {
+    let editor = Editor::new();
+    let next = gtk::Button::with_label("Next");
+    next.add_css_class("suggested-action");
+    let navigation = Rc::new(Navigation {
+        editor: editor.clone(),
+        stack: gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .build(),
+        back: gtk::Button::with_label("Back"),
+        next,
+    });
+    let stack = &navigation.stack;
+    let navigate: Navigate = Rc::new(glib::clone!(
+        #[weak]
+        stack,
+        move |page| stack.set_visible_child_name(page.title())
+    ));
+    for page in Page::ALL {
+        let content = pages::build(page, &editor, &navigate);
+        stack.add_titled(&content, Some(page.title()), page.title());
+    }
+    navigation.connect();
 
+    let content = adw::ToolbarView::new();
+    content.add_top_bar(&new_header(&editor, &navigate));
+    content.set_content(Some(stack));
+    content.add_bottom_bar(&navigation.bar());
+    let split = adw::NavigationSplitView::builder()
+        .sidebar(&adw::NavigationPage::new(&new_sidebar(stack), "vessel"))
+        .content(&adw::NavigationPage::new(&content, "Profile"))
+        .build();
+    let (width, height) = SIZE;
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("vessel")
-        .default_width(1000)
-        .default_height(720)
+        .default_width(width)
+        .default_height(height)
+        .content(&split)
         .build();
+    window.present();
+}
 
-    let stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .build();
-    let index = Rc::new(Cell::new(0usize));
-    let back = gtk::Button::builder().label("Back").build();
-    let next = gtk::Button::builder()
-        .label("Next")
-        .css_classes(["suggested-action"])
-        .build();
+impl Navigation {
+    fn connect(self: &Rc<Self>) {
+        let navigation = self.clone();
+        self.editor.follow(move |_, _| navigation.refresh());
+        let weak = Rc::downgrade(self);
+        self.stack.connect_visible_child_name_notify(move |_| {
+            if let Some(navigation) = weak.upgrade() {
+                navigation.refresh();
+            }
+        });
+        self.connect_step(&self.back, Page::previous);
+        self.connect_step(&self.next, Page::next);
+    }
 
-    let refresh_nav: Rc<dyn Fn()> = {
-        let (stack, index, back, next, s) = (
-            stack.clone(),
-            index.clone(),
-            back.clone(),
-            next.clone(),
-            s.clone(),
-        );
-        Rc::new(move || {
-            if let Some(i) = stack
-                .visible_child_name()
-                .and_then(|n| ORDER.iter().position(|(name, _)| *name == n))
+    fn connect_step(self: &Rc<Self>, button: &gtk::Button, step: fn(Page) -> Option<Page>) {
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            if let Some(navigation) = weak.upgrade()
+                && let Some(page) = step(navigation.page())
             {
-                index.set(i);
-            }
-            let i = index.get();
-            back.set_sensitive(i > 0);
-            next.set_visible(i + 1 < ORDER.len());
-            let blocked = ORDER[i].0 == REVIEW && s.borrow().valid.is_none();
-            next.set_sensitive(!blocked);
-        })
-    };
-    let nav: Navigate = {
-        let stack = stack.clone();
-        Rc::new(move |name: &str| stack.set_visible_child_name(name))
-    };
-
-    for (name, title) in ORDER {
-        let child = match *name {
-            pages::START => pages::start::build(&s, nav.clone()),
-            pages::SYSTEM => pages::system::build(&s),
-            pages::BOOT => pages::boot::build(&s),
-            pages::DESKTOP => pages::desktop::build(&s),
-            pages::REPOS => pages::repos::build(&s),
-            pages::PACKAGES => pages::packages::build(&s),
-            pages::REVIEW => pages::review::build(&s),
-            _ => pages::output::build(&s),
-        };
-        stack.add_titled(&child, Some(name), title);
-    }
-    {
-        let refresh_nav = refresh_nav.clone();
-        stack.connect_visible_child_name_notify(move |_| refresh_nav());
-    }
-    {
-        let refresh_nav = refresh_nav.clone();
-        state::on_change(&s, move |_, _, _| refresh_nav());
-    }
-    {
-        let (index, nav) = (index.clone(), nav.clone());
-        back.connect_clicked(move |_| {
-            if index.get() > 0 {
-                nav(ORDER[index.get() - 1].0);
-            }
-        });
-    }
-    {
-        let (index, nav) = (index.clone(), nav.clone());
-        next.connect_clicked(move |_| {
-            if index.get() + 1 < ORDER.len() {
-                nav(ORDER[index.get() + 1].0);
+                navigation.stack.set_visible_child_name(page.title());
             }
         });
     }
 
-    let sidebar = gtk::StackSidebar::builder()
-        .stack(&stack)
-        .vexpand(true)
-        .build();
-    let sidebar_view = adw::ToolbarView::new();
-    sidebar_view.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
-    sidebar_view.set_content(Some(&sidebar));
+    fn page(&self) -> Page {
+        let title = self.stack.visible_child_name();
+        let page = title.and_then(|title| Page::from_title(&title));
+        page.unwrap_or(Page::Start)
+    }
 
+    fn refresh(&self) {
+        let page = self.page();
+        self.back.set_sensitive(page.previous().is_some());
+        self.next.set_visible(page.next().is_some());
+        let is_valid = self.editor.current().valid().is_some();
+        self.next.set_sensitive(page != Page::Review || is_valid);
+    }
+
+    fn bar(&self) -> gtk::Box {
+        let bar = gtk::Box::builder()
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        bar.append(&self.back);
+        bar.append(&gtk::Box::builder().hexpand(true).build());
+        bar.append(&self.next);
+        bar
+    }
+}
+
+fn new_header(editor: &Rc<Editor>, navigate: &Navigate) -> adw::HeaderBar {
+    let button = |icon, tooltip| {
+        let button = gtk::Button::from_icon_name(icon);
+        button.set_tooltip_text(Some(tooltip));
+        button
+    };
+    let open = button("document-open-symbolic", "Open profile");
+    let save = button("document-save-symbolic", "Save profile");
+    let save_as = button("document-save-as-symbolic", "Save profile as…");
+    let (target, navigate) = (editor.clone(), navigate.clone());
+    open.connect_clicked(move |button| {
+        let navigate = navigate.clone();
+        files::open(&target, button, move || navigate(Page::System));
+    });
+    let target = editor.clone();
+    save.connect_clicked(move |button| files::save(&target, button));
+    let target = editor.clone();
+    save_as.connect_clicked(move |button| files::save_as(&target, button));
     let header = adw::HeaderBar::new();
-    let open_btn = gtk::Button::builder()
-        .icon_name("document-open-symbolic")
-        .tooltip_text("Open profile")
-        .build();
-    let save_btn = gtk::Button::builder()
-        .icon_name("document-save-symbolic")
-        .tooltip_text("Save profile")
-        .build();
-    let save_as_btn = gtk::Button::builder()
-        .icon_name("document-save-as-symbolic")
-        .tooltip_text("Save profile as…")
-        .build();
-    header.pack_start(&open_btn);
-    header.pack_end(&save_as_btn);
-    header.pack_end(&save_btn);
-    {
-        let (s, nav) = (s.clone(), nav.clone());
-        open_btn.connect_clicked(move |btn| {
-            let nav = nav.clone();
-            open_profile(&s, btn, move || nav(pages::SYSTEM));
-        });
-    }
-    {
-        let s = s.clone();
-        save_btn.connect_clicked(move |btn| save_profile(&s, btn, false));
-    }
-    {
-        let s = s.clone();
-        save_as_btn.connect_clicked(move |btn| save_profile(&s, btn, true));
-    }
+    header.pack_start(&open);
+    header.pack_end(&save_as);
+    header.pack_end(&save);
+    header
+}
 
-    let bottom = gtk::Box::builder()
-        .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-    bottom.append(&back);
-    bottom.append(&gtk::Box::builder().hexpand(true).build());
-    bottom.append(&next);
-
-    let content_view = adw::ToolbarView::new();
-    content_view.add_top_bar(&header);
-    content_view.set_content(Some(&stack));
-    content_view.add_bottom_bar(&bottom);
-
-    let split = adw::NavigationSplitView::builder()
-        .sidebar(
-            &adw::NavigationPage::builder()
-                .title("vessel")
-                .child(&sidebar_view)
-                .build(),
-        )
-        .content(
-            &adw::NavigationPage::builder()
-                .title("Profile")
-                .child(&content_view)
-                .build(),
-        )
-        .build();
-    window.set_content(Some(&split));
-    refresh_nav();
-    window
+fn new_sidebar(stack: &gtk::Stack) -> adw::ToolbarView {
+    let list = gtk::StackSidebar::builder().stack(stack).vexpand(true);
+    let sidebar = adw::ToolbarView::new();
+    sidebar.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    sidebar.set_content(Some(&list.build()));
+    sidebar
 }

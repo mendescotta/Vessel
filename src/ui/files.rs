@@ -1,71 +1,107 @@
-use std::path::PathBuf;
-
-use adw::prelude::*;
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::pages::show_error;
+use crate::editor::Editor;
+use crate::files;
 use gtk::gio;
+use gtk::prelude::*;
+use std::path::PathBuf;
+use std::rc::Rc;
 
-use crate::profile::Profile;
-use crate::ui::pages::show_error;
-use crate::ui::state::{self, Shared};
+pub(super) enum Kind {
+    File,
+    Folder,
+}
 
-fn toml_filter() -> gio::ListStore {
+/// Asks for a profile to edit, and calls `done` when it is open.
+pub(super) fn open(
+    editor: &Rc<Editor>,
+    parent: &impl IsA<gtk::Widget>,
+    done: impl FnOnce() + 'static,
+) {
+    let dialog = gtk::FileDialog::builder()
+        .title("Open profile")
+        .filters(&profiles())
+        .build();
+    let (editor, widget) = (editor.clone(), parent.clone());
+    let window = window_of(parent);
+    dialog.open(window.as_ref(), gio::Cancellable::NONE, move |file| {
+        let Some(path) = path_of(file) else {
+            return;
+        };
+        match files::load(&path) {
+            Ok(profile) => {
+                editor.open(profile, Some(path));
+                done();
+            }
+            Err(error) => show_error(&widget, "Couldn't open profile", &error.to_string()),
+        }
+    });
+}
+
+/// Saves the profile to its file, or asks for one.
+pub(super) fn save(editor: &Rc<Editor>, parent: &impl IsA<gtk::Widget>) {
+    match editor.path() {
+        Some(path) => write(editor, parent, path),
+        None => save_as(editor, parent),
+    }
+}
+
+pub(super) fn save_as(editor: &Rc<Editor>, parent: &impl IsA<gtk::Widget>) {
+    let name = format!("{}.toml", editor.current().profile().file_name());
+    let dialog = gtk::FileDialog::builder()
+        .title("Save profile")
+        .initial_name(name)
+        .filters(&profiles())
+        .build();
+    let (editor, widget) = (editor.clone(), parent.clone());
+    let window = window_of(parent);
+    dialog.save(window.as_ref(), gio::Cancellable::NONE, move |file| {
+        if let Some(path) = path_of(file) {
+            write(&editor, &widget, path);
+        }
+    });
+}
+
+pub(super) fn choose(
+    title: &str,
+    kind: &Kind,
+    parent: &impl IsA<gtk::Widget>,
+    done: impl FnOnce(PathBuf) + 'static,
+) {
+    let dialog = gtk::FileDialog::builder().title(title).build();
+    let window = window_of(parent);
+    let done = move |file| {
+        if let Some(path) = path_of(file) {
+            done(path);
+        }
+    };
+    match kind {
+        Kind::File => dialog.open(window.as_ref(), gio::Cancellable::NONE, done),
+        Kind::Folder => dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, done),
+    }
+}
+
+fn write(editor: &Editor, parent: &impl IsA<gtk::Widget>, path: PathBuf) {
+    match files::save(editor.current().profile(), &path) {
+        Ok(()) => editor.set_path(path),
+        Err(error) => show_error(parent, "Couldn't save profile", &error.to_string()),
+    }
+}
+
+/// A dialog that is closed without a choice also ends with an error.
+fn path_of(file: Result<gio::File, gtk::glib::Error>) -> Option<PathBuf> {
+    file.ok()?.path()
+}
+
+fn window_of(widget: &impl IsA<gtk::Widget>) -> Option<gtk::Window> {
+    widget.root().and_downcast()
+}
+
+fn profiles() -> gio::ListStore {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("vessel profiles (*.toml)"));
     filter.add_pattern("*.toml");
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     filters
-}
-
-pub fn open_profile(s: &Shared, parent: &impl IsA<gtk::Widget>, then: impl Fn() + 'static) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Open profile")
-        .filters(&toml_filter())
-        .build();
-    let window = parent.root().and_downcast::<gtk::Window>();
-    let s = s.clone();
-    let parent = parent.clone().upcast::<gtk::Widget>();
-    dialog.open(window.as_ref(), gio::Cancellable::NONE, move |res| {
-        let Some(path) = res.ok().and_then(|f| f.path()) else {
-            return;
-        };
-        match Profile::load(&path) {
-            Ok(p) => {
-                state::replace(&s, p);
-                s.borrow_mut().profile_path = Some(path);
-                then();
-            }
-            Err(e) => show_error(&parent, "Couldn't open profile", &e.to_string()),
-        }
-    });
-}
-
-pub fn save_profile(s: &Shared, parent: &impl IsA<gtk::Widget>, save_as: bool) {
-    let existing = s.borrow().profile_path.clone();
-    match existing {
-        Some(path) if !save_as => write(s, parent.upcast_ref(), path),
-        _ => {
-            let name = format!("{}.toml", s.borrow().profile.name);
-            let dialog = gtk::FileDialog::builder()
-                .title("Save profile")
-                .initial_name(&name)
-                .filters(&toml_filter())
-                .build();
-            let window = parent.root().and_downcast::<gtk::Window>();
-            let s = s.clone();
-            let parent = parent.clone().upcast::<gtk::Widget>();
-            dialog.save(window.as_ref(), gio::Cancellable::NONE, move |res| {
-                if let Some(path) = res.ok().and_then(|f| f.path()) {
-                    write(&s, &parent, path);
-                }
-            });
-        }
-    }
-}
-
-fn write(s: &Shared, parent: &gtk::Widget, path: PathBuf) {
-    let result = s.borrow().profile.save(&path);
-    match result {
-        Ok(()) => s.borrow_mut().profile_path = Some(path),
-        Err(e) => show_error(parent, "Couldn't save profile", &e.to_string()),
-    }
 }

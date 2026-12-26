@@ -1,62 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{issues, new_page};
+use crate::editor::Editor;
+use crate::ui::rows::{member_rows, switch_row};
 use adw::prelude::*;
+use gtk::glib;
+use std::rc::Rc;
+use vessel_core::Profile;
+use vessel_core::bootloader::Owners;
+use vessel_core::check::Field;
+use vessel_core::option::Bootloader;
 
-use super::{issues_group, page, switch_row, toggle_in};
-use crate::profile::validate::firmware_owners;
-use crate::profile::{Bootloader, Profile};
-use crate::ui::state::{self, Shared};
-
-pub fn build(s: &Shared) -> gtk::Widget {
-    let page = page(
+pub(super) fn build(editor: &Rc<Editor>) -> adw::PreferencesPage {
+    let page = new_page(
         "Boot",
-        "Pick one or more bootloaders, or none if you add your own. The first one in the list that supports a firmware path boots it, so rEFInd (UEFI only) needs GRUB for BIOS machines.",
+        "Pick one or more bootloaders, or none if you add your own. The first one in the list \
+         that supports a firmware path boots it, so rEFInd (UEFI only) needs GRUB for BIOS \
+         machines.",
     );
-    page.add(&issues_group(s, &["bootloaders"]));
-
-    let loaders = adw::PreferencesGroup::builder()
-        .title("Bootloaders")
-        .build();
-    for b in Bootloader::GUI.iter().copied() {
-        let roles = match (b.bios(), b.uefi()) {
-            (true, true) => "BIOS and UEFI",
-            _ => "UEFI only",
-        };
-        loaders.add(&switch_row(
-            s,
-            b.label(),
-            Some(roles),
-            move |p| p.bootloaders.contains(&b),
-            move |p, on| toggle_in(&mut p.bootloaders, b, on),
-        ));
-    }
-    page.add(&loaders);
-
-    let fw = adw::PreferencesGroup::builder().title("Firmware").build();
-    fw.add(&switch_row(
-        s,
-        "UEFI-only ISO",
-        Some("Skip BIOS boot entirely"),
-        |p| p.uefi_only,
-        |p, on| p.uefi_only = on,
-    ));
-    let coverage = adw::ActionRow::builder().title("Coverage").build();
-    coverage.set_subtitle(&coverage_text(&s.borrow().profile));
-    {
-        let coverage = coverage.clone();
-        state::on_change(s, move |p, _, _| coverage.set_subtitle(&coverage_text(p)));
-    }
-    fw.add(&coverage);
-    page.add(&fw);
-
-    page.upcast()
+    page.add(&issues(editor, &[Field::Bootloaders]));
+    page.add(&bootloaders(editor));
+    page.add(&firmware(editor));
+    page
 }
 
-fn coverage_text(p: &Profile) -> String {
-    let fw = firmware_owners(p);
-    let name = |b: Option<Bootloader>| b.map(|b| b.label()).unwrap_or("none");
-    let bios = if p.uefi_only {
-        "skipped".to_string()
+fn bootloaders(editor: &Rc<Editor>) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title("Bootloaders");
+    let group = group.build();
+    let rows = member_rows(
+        editor,
+        &Bootloader::OFFERED,
+        Bootloader::label,
+        |profile| &profile.bootloaders,
+        |profile| &mut profile.bootloaders,
+    );
+    for (row, bootloader) in rows.iter().zip(Bootloader::OFFERED) {
+        row.set_subtitle(if bootloader.boots_bios() {
+            "BIOS and UEFI"
+        } else {
+            "UEFI only"
+        });
+        group.add(row);
+    }
+    group
+}
+
+fn firmware(editor: &Rc<Editor>) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title("Firmware").build();
+    let uefi_only = switch_row(
+        editor,
+        "UEFI-only ISO",
+        |profile| profile.uefi_only,
+        |profile, is_active| profile.uefi_only = is_active,
+    );
+    uefi_only.set_subtitle("Skip BIOS boot entirely");
+    group.add(&uefi_only);
+    let coverage = adw::ActionRow::builder().title("Coverage").build();
+    group.add(&coverage);
+    editor.follow(glib::clone!(
+        #[weak]
+        coverage,
+        move |checked, _| coverage.set_subtitle(&describe_coverage(checked.profile()))
+    ));
+    group
+}
+
+fn describe_coverage(profile: &Profile) -> String {
+    let owners = Owners::of(profile);
+    let label = |owner: Option<Bootloader>| owner.map_or("none", Bootloader::label);
+    let bios = if profile.uefi_only {
+        "skipped"
     } else {
-        name(fw.bios).to_string()
+        label(owners.bios)
     };
-    format!("BIOS: {bios} · UEFI: {}", name(fw.uefi))
+    format!("BIOS: {bios} · UEFI: {}", label(owners.uefi))
 }

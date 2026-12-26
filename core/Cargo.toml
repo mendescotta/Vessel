@@ -1,0 +1,14 @@
+[package]
+name = "vessel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The profile of a live image and its build script, without an operating system"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
+
+[lints]
+workspace = true

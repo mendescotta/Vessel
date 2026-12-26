@@ -1,38 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{issues, new_page};
+use crate::editor::Editor;
+use crate::ui::rows::{Choice, choice_row, member_rows};
 use adw::prelude::*;
+use std::rc::Rc;
+use vessel_core::check::Field;
+use vessel_core::option::{Desktop, DisplayManager};
 
-use super::{enum_row, issues_group, page, switch_row, toggle_in};
-use crate::profile::{Desktop, DisplayManager};
-use crate::ui::state::Shared;
-
-pub fn build(s: &Shared) -> gtk::Widget {
-    let page = page(
+pub(super) fn build(editor: &Rc<Editor>) -> adw::PreferencesPage {
+    let page = new_page(
         "Desktop",
-        "Choose any number of desktops (none gives a console-only ISO) and one display manager to log in to them.",
+        "Choose any number of desktops (none gives a console-only ISO) and one display manager \
+         to log in to them.",
     );
-    page.add(&issues_group(s, &["display_manager"]));
-
+    page.add(&issues(editor, &[Field::Desktops, Field::DisplayManager]));
     let desktops = adw::PreferencesGroup::builder().title("Desktops").build();
-    for d in Desktop::ALL.iter().copied() {
-        desktops.add(&switch_row(
-            s,
-            d.label(),
-            None,
-            move |p| p.desktops.contains(&d),
-            move |p, on| toggle_in(&mut p.desktops, d, on),
-        ));
+    for row in member_rows(
+        editor,
+        Desktop::ALL,
+        Desktop::label,
+        |profile| &profile.desktops,
+        |profile| &mut profile.desktops,
+    ) {
+        desktops.add(&row);
     }
     page.add(&desktops);
-
-    let dm = adw::PreferencesGroup::builder().title("Login").build();
-    dm.add(&enum_row(
-        s,
-        "Display manager",
-        DisplayManager::ALL,
-        DisplayManager::label,
-        |p| p.display_manager,
-        |p, v| p.display_manager = v,
-    ));
-    page.add(&dm);
-
-    page.upcast()
+    let login = adw::PreferencesGroup::builder().title("Login").build();
+    let display_manager = Choice {
+        all: DisplayManager::ALL,
+        label: DisplayManager::label,
+        get: |profile| profile.display_manager,
+        set: |profile, value| profile.display_manager = value,
+    };
+    login.add(&choice_row(editor, "Display manager", &display_manager));
+    page.add(&login);
+    page
 }
