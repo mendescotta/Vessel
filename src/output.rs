@@ -140,8 +140,12 @@ fn copy_folder(source: &Path, target: &Path) -> io::Result<()> {
             symlink(fs::read_link(&from)?, &to)?;
         } else if kind.is_dir() {
             copy_folder(&from, &to)?;
-        } else {
+        } else if kind.is_file() {
             fs::copy(&from, &to)?;
+        } else {
+            // Opening a pipe would wait for ever.
+            let message = format!("{} is not a file, folder or link", from.display());
+            return Err(io::Error::new(ErrorKind::InvalidInput, message));
         }
     }
     Ok(())
