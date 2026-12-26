@@ -3,7 +3,7 @@ for file in hostname locale.conf vconsole.conf rc.conf default/libc-locales dini
 	if [ -L "$ROOTFS/etc/$file" ]; then rm "$ROOTFS/etc/$file"; fi
 done
 printf '%s\n' "$LIVE_HOSTNAME" > "$ROOTFS/etc/hostname"
-ln -sf "/usr/share/zoneinfo/$LIVE_TIMEZONE" "$ROOTFS/etc/localtime"
+ln -sfn "/usr/share/zoneinfo/$LIVE_TIMEZONE" "$ROOTFS/etc/localtime"
 if [ -f "$ROOTFS/etc/rc.conf" ]; then
 	printf 'KEYMAP=%s\nTIMEZONE=%s\n' "$LIVE_KEYMAP" "$LIVE_TIMEZONE" >> "$ROOTFS/etc/rc.conf"
 fi
