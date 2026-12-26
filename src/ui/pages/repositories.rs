@@ -50,7 +50,7 @@ fn required_row(editor: &Rc<Editor>) -> adw::ActionRow {
         .css_classes(["suggested-action"])
         .build();
     let row = adw::ActionRow::builder()
-        .title("The chosen init or userland needs more repositories")
+        .title("The chosen init needs more repositories")
         .build();
     row.add_suffix(&add);
     editor.follow(glib::clone!(

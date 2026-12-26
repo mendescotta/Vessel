@@ -6,7 +6,7 @@ usable from the command line.
 
 ```
 vessel --generate profile.toml --out <dir>
-cd <dir> && sudo ./build.sh        # ISO lands in out/<name>-<YYYYMMDD>.iso
+cd <dir> && sudo ./build.sh        # ISO lands in out/, e.g. dinit_base-20260101.iso
 ```
 
 ## Profile

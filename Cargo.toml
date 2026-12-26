@@ -13,7 +13,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "A GTK4 frontend for void-mklive"
+description = "A GTK4 editor for profiles of Void Linux live images"
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.7", features = ["v1_6"] }
