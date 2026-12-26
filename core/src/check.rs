@@ -243,6 +243,8 @@ impl Issues {
                     self.error(field, message);
                 } else if is_option(name) {
                     self.error(field, format!("{name:?} can't start with '-'"));
+                } else if field == Field::Services && !is_file_name(name) {
+                    self.error(field, format!("service {name:?} can't be a path"));
                 }
             }
         }
@@ -278,13 +280,14 @@ impl Issues {
             let message = "root password must be nonempty and contain no newline or NUL";
             self.error(Field::Live, message);
         }
-        for (name, value) in [
-            ("locale", &live.locale),
-            ("keymap", &live.keymap),
-            ("timezone", &live.timezone),
+        for (name, value, others) in [
+            ("locale", &live.locale, "_.@-"),
+            ("keymap", &live.keymap, "_.+-"),
+            ("timezone", &live.timezone, "_+-/"),
         ] {
-            if !is_word(value) {
-                let message = format!("{name} {value:?} must be a single value without spaces");
+            if !is_setting(value, others) {
+                let message =
+                    format!("{name} {value:?} must be letters, digits or any of {others}");
                 self.error(Field::Live, message);
             }
         }
@@ -329,6 +332,16 @@ impl Issues {
 
 fn is_word(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(char::is_whitespace)
+}
+
+/// The script puts these into patterns and paths. Nothing may have a meaning there.
+fn is_setting(text: &str, others: &str) -> bool {
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || others.contains(c);
+    text.starts_with(|c: char| c.is_ascii_alphanumeric()) && text.chars().all(is_valid)
+}
+
+fn is_file_name(text: &str) -> bool {
+    !text.contains('/') && !matches!(text, "." | "..")
 }
 
 /// Whether a command would take it as an option.

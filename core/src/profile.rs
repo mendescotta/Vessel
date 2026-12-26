@@ -109,6 +109,14 @@ impl Profile {
         toml::to_string_pretty(self)
     }
 
+    /// The name as that of a file or folder, which never leads elsewhere.
+    pub fn file_name(&self) -> String {
+        match self.name.as_str() {
+            "" | "." | ".." => "vessel".into(),
+            name => name.replace('/', "-"),
+        }
+    }
+
     pub fn has_secret(&self) -> bool {
         self.live.root_password.is_some()
     }

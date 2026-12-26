@@ -47,7 +47,7 @@ pub(super) fn save(editor: &Rc<Editor>, parent: &impl IsA<gtk::Widget>) {
 }
 
 pub(super) fn save_as(editor: &Rc<Editor>, parent: &impl IsA<gtk::Widget>) {
-    let name = format!("{}.toml", editor.current().profile().name);
+    let name = format!("{}.toml", editor.current().profile().file_name());
     let dialog = gtk::FileDialog::builder()
         .title("Save profile")
         .initial_name(name)

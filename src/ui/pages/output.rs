@@ -126,8 +126,7 @@ impl OutputPage {
         if let Some(folder) = self.chosen.borrow().as_ref() {
             return folder.clone();
         }
-        let current = self.editor.current();
-        let name = &current.profile().name;
+        let name = self.editor.current().profile().file_name();
         glib::home_dir().join("vessel").join(name)
     }
 

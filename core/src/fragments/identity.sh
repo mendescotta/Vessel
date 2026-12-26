@@ -1,3 +1,7 @@
+# A link in the overlay must not lead these writes out of the image.
+for file in hostname locale.conf vconsole.conf rc.conf default/libc-locales dinit.d/boot.d; do
+	if [ -L "$ROOTFS/etc/$file" ]; then rm "$ROOTFS/etc/$file"; fi
+done
 printf '%s\n' "$LIVE_HOSTNAME" > "$ROOTFS/etc/hostname"
 ln -sf "/usr/share/zoneinfo/$LIVE_TIMEZONE" "$ROOTFS/etc/localtime"
 if [ -f "$ROOTFS/etc/rc.conf" ]; then
