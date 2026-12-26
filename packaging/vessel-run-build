@@ -3,7 +3,7 @@
 #
 # Other programs of the user can write to that folder at any time. So nothing in it is run:
 # the script and its files are copied to a folder of root, the copy has to match the checksum
-# that Vessel made before the user was asked for a password, and the copy is run. Its scratch
+# that Vessel made while it saved the folder, and the copy is run. Its scratch
 # files stay with it. Only the user's own rights are used to put the images into the folder.
 set -eu
 umask 022

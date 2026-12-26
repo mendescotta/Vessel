@@ -3,14 +3,13 @@ use super::new_page;
 use crate::editor::Editor;
 use crate::error::Error;
 use crate::ui::files::{self, Kind};
-use crate::{build, checksum, output, voidlab};
+use crate::{build, output, voidlab};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use vessel_core::script;
 
 /// Checks a copy of the folder and runs its script. The policy of polkit names this path.
 const LAUNCHER: &str = "/usr/libexec/vessel/run-build";
@@ -26,8 +25,9 @@ struct OutputPage {
     status: gtk::Label,
     log: gtk::TextView,
     chosen: RefCell<Option<PathBuf>>,
-    /// The folder with the script of the profile as it is now.
-    saved: RefCell<Option<PathBuf>>,
+    /// The folder with the script of the profile as it is now, and the checksum of what was
+    /// saved there.
+    saved: RefCell<Option<(PathBuf, String)>>,
 }
 
 pub(super) fn build(editor: &Rc<Editor>) -> gtk::Widget {
@@ -56,8 +56,7 @@ pub(super) fn build(editor: &Rc<Editor>) -> gtk::Widget {
     // The listener keeps the page.
     editor.follow(move |_, _| {
         page.show_folder();
-        page.saved.take();
-        page.run.set_sensitive(false);
+        page.forget_saved();
     });
     toasts.upcast()
 }
@@ -83,6 +82,7 @@ impl OutputPage {
                 if let Some(page) = weak.upgrade() {
                     page.chosen.replace(Some(path));
                     page.show_folder();
+                    page.forget_saved();
                 }
             });
         });
@@ -137,6 +137,12 @@ impl OutputPage {
         self.folder.set_subtitle(&folder.to_string_lossy());
     }
 
+    /// What was saved is not what the page shows any more.
+    fn forget_saved(&self) {
+        self.saved.take();
+        self.run.set_sensitive(false);
+    }
+
     fn save(&self) {
         let current = self.editor.current();
         let Some(valid) = current.valid() else {
@@ -144,11 +150,17 @@ impl OutputPage {
             return;
         };
         let folder = self.target();
+        self.forget_saved();
         match output::save(valid, &folder, &voidlab()) {
-            Ok(script) => {
-                self.toast(&format!("Saved {}", script.display()));
-                self.saved.replace(Some(folder));
-                self.run.set_sensitive(true);
+            Ok(saved) => {
+                self.toast(&format!("Saved {}", saved.script.display()));
+                match saved.checksum {
+                    Ok(checksum) => {
+                        self.saved.replace(Some((folder, checksum)));
+                        self.run.set_sensitive(true);
+                    }
+                    Err(error) => self.toast(&format!("Build now can't use it: {error}")),
+                }
             }
             Err(error) => {
                 let folder = folder.display();
@@ -163,26 +175,18 @@ impl OutputPage {
     }
 
     fn start_build(self: &Rc<Self>) {
-        let Some(folder) = self.saved.borrow().clone() else {
+        let Some((folder, checksum)) = self.saved.borrow().clone() else {
             return;
         };
-        let current = self.editor.current();
-        let Some(valid) = current.valid() else {
-            return;
-        };
-        // Another program may have changed the saved one.
-        let script = script::generate(valid, &voidlab());
         self.run.set_sensitive(false);
         self.log_group.set_visible(true);
         self.status.set_text("Building… (authentication required)");
         self.log.buffer().set_text("");
 
-        let target = folder.clone();
+        let mut command = Command::new("pkexec");
+        command.arg(LAUNCHER).arg(&folder).arg(checksum);
         let (sender, lines) = async_channel::unbounded();
         let build = gio::spawn_blocking(move || {
-            let checksum = checksum::of(&target, &script)?;
-            let mut command = Command::new("pkexec");
-            command.arg(LAUNCHER).arg(target).arg(checksum);
             build::run(command, |line| {
                 // Without a window there is nobody to tell.
                 let _ = sender.send_blocking(line);
