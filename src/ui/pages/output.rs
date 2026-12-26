@@ -3,15 +3,16 @@ use super::new_page;
 use crate::editor::Editor;
 use crate::error::Error;
 use crate::ui::files::{self, Kind};
-use crate::{build, output, voidlab};
+use crate::{build, checksum, output, voidlab};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use vessel_core::script;
 
-/// Checks the folder and runs its script. The policy of polkit names this path.
+/// Checks a copy of the folder and runs its script. The policy of polkit names this path.
 const LAUNCHER: &str = "/usr/libexec/vessel/run-build";
 /// What pkexec returns if the user is not authorized or the launcher is missing.
 const NOT_AUTHORIZED: [i32; 2] = [126, 127];
@@ -66,7 +67,8 @@ impl OutputPage {
         let page = new_page(
             "Output & build",
             "Save writes profile.toml, build.sh and its helper files to a folder you can keep, \
-             copy or run later with `sudo ./build.sh`. Build now runs it here.",
+             copy or run later with `sudo ./build.sh`. Build now runs a private copy in /var/tmp \
+             and puts the ISO into the folder.",
         );
         self.toasts.set_child(Some(&page));
 
@@ -164,15 +166,23 @@ impl OutputPage {
         let Some(folder) = self.saved.borrow().clone() else {
             return;
         };
+        let current = self.editor.current();
+        let Some(valid) = current.valid() else {
+            return;
+        };
+        // Another program may have changed the saved one.
+        let script = script::generate(valid, &voidlab());
         self.run.set_sensitive(false);
         self.log_group.set_visible(true);
         self.status.set_text("Building… (authentication required)");
         self.log.buffer().set_text("");
 
-        let mut command = Command::new("pkexec");
-        command.arg(LAUNCHER).arg(&folder);
+        let target = folder.clone();
         let (sender, lines) = async_channel::unbounded();
         let build = gio::spawn_blocking(move || {
+            let checksum = checksum::of(&target, &script)?;
+            let mut command = Command::new("pkexec");
+            command.arg(LAUNCHER).arg(target).arg(checksum);
             build::run(command, |line| {
                 // Without a window there is nobody to tell.
                 let _ = sender.send_blocking(line);

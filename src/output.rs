@@ -12,7 +12,7 @@ use vessel_core::option::Preset;
 use vessel_core::script::{self, HOOK, OVERLAY};
 
 const PROFILE: &str = "profile.toml";
-const SCRIPT: &str = "build.sh";
+pub(crate) const SCRIPT: &str = "build.sh";
 
 /// Writes the folder, in place of what an earlier save has left there. Images and
 /// scratch files stay. Returns the script.
