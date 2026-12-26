@@ -19,6 +19,8 @@ pub enum Error {
     OverlayAround(PathBuf),
     Panic,
     Profile(profile::Error),
+    /// A chosen file or folder is where saving deletes what was there.
+    Replaced(PathBuf),
     Start {
         program: String,
         source: io::Error,
@@ -59,6 +61,11 @@ impl fmt::Display for Error {
             ),
             Self::Panic => write!(f, "it stopped unexpectedly; see the terminal output"),
             Self::Profile(error) => write!(f, "{error}"),
+            Self::Replaced(path) => write!(
+                f,
+                "{} is in a folder that saving replaces; move it out of the output folder",
+                path.display()
+            ),
             Self::Start { program, source } => write!(f, "{program}: {source}"),
             Self::Unwritable(reason) => write!(f, "the profile has no TOML form: {reason}"),
         }

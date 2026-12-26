@@ -26,9 +26,10 @@ pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<Pat
     if let Some(source) = overlay {
         refuse_overlay_around(folder, source)?;
     }
+    let hook = profile.post_rootfs_hook.as_deref().map(Path::new);
+    refuse_replaced(folder, overlay, hook)?;
     save_assets(folder)?;
     save_overlay(overlay, &folder.join(OVERLAY))?;
-    let hook = profile.post_rootfs_hook.as_deref().map(Path::new);
     save_hook(hook, &folder.join(HOOK))?;
 
     // The saved profile refers to the copies.
@@ -46,6 +47,27 @@ fn refuse_overlay_around(folder: &Path, overlay: &Path) -> Result<(), Error> {
     let folder = folder.canonicalize().map_err(Error::file(folder))?;
     if folder.starts_with(&overlay) {
         return Err(Error::OverlayAround(overlay));
+    }
+    Ok(())
+}
+
+/// Saving deletes these folders first, and with them a source inside.
+fn refuse_replaced(
+    folder: &Path,
+    overlay: Option<&Path>,
+    hook: Option<&Path>,
+) -> Result<(), Error> {
+    let folder = folder.canonicalize().map_err(Error::file(folder))?;
+    let mut replaced = vec![folder.join(assets::FOLDER)];
+    let target = folder.join(OVERLAY);
+    if !overlay.is_some_and(|source| is_same(source, &target)) {
+        replaced.push(target);
+    }
+    for source in overlay.into_iter().chain(hook) {
+        let path = source.canonicalize().map_err(Error::file(source))?;
+        if replaced.iter().any(|folder| path.starts_with(folder)) {
+            return Err(Error::Replaced(path));
+        }
     }
     Ok(())
 }
