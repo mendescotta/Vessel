@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The folder with the script, the profile and everything else the script needs.
 use crate::assets;
+use crate::checksum::Listing;
 use crate::error::Error;
 use crate::files;
 use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use vessel_core::ValidProfile;
 use vessel_core::option::Preset;
@@ -14,9 +15,17 @@ use vessel_core::script::{self, HOOK, OVERLAY};
 const PROFILE: &str = "profile.toml";
 const SCRIPT: &str = "build.sh";
 
+#[derive(Debug)]
+pub struct Saved {
+    pub script: PathBuf,
+    /// Of the bytes that were saved, for the launcher. It fails if an overlay or hook that
+    /// was already in the folder is one that only `sudo ./build.sh` can use.
+    pub checksum: Result<String, Error>,
+}
+
 /// Writes the folder, in place of what an earlier save has left there. Images and
-/// scratch files stay. Returns the script.
-pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<PathBuf, Error> {
+/// scratch files stay.
+pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<Saved, Error> {
     let mut profile = valid.get().clone();
     if profile.repos.presets.contains(&Preset::Voidlab) && voidlab.is_empty() {
         return Err(Error::NoVoidlab);
@@ -28,9 +37,10 @@ pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<Pat
     }
     let hook = profile.post_rootfs_hook.as_deref().map(Path::new);
     refuse_replaced(folder, overlay, hook)?;
-    save_assets(folder)?;
-    save_overlay(overlay, &folder.join(OVERLAY))?;
-    save_hook(hook, &folder.join(HOOK))?;
+    let mut listing = Listing::default();
+    save_assets(folder, &mut listing)?;
+    let kept_overlay = save_overlay(overlay, folder, &mut listing)?;
+    let kept_hook = save_hook(hook, folder, &mut listing)?;
 
     // The saved profile refers to the copies.
     profile.overlay_dir = overlay.map(|_| OVERLAY.into());
@@ -38,8 +48,16 @@ pub fn save(valid: ValidProfile<'_>, folder: &Path, voidlab: &str) -> Result<Pat
     files::save(&profile, &folder.join(PROFILE))?;
     let path = folder.join(SCRIPT);
     let mode = if profile.has_secret() { 0o700 } else { 0o755 };
-    files::write(&path, &script::generate(valid, voidlab), mode)?;
-    Ok(path)
+    let script = script::generate(valid, voidlab);
+    files::write(&path, &script, mode)?;
+    listing.add_text(Path::new(SCRIPT), &script)?;
+    let checksum = kept_overlay
+        .and(kept_hook)
+        .and_then(|()| listing.checksum());
+    Ok(Saved {
+        script: path,
+        checksum,
+    })
 }
 
 fn refuse_overlay_around(folder: &Path, overlay: &Path) -> Result<(), Error> {
@@ -72,7 +90,7 @@ fn refuse_replaced(
     Ok(())
 }
 
-fn save_assets(folder: &Path) -> Result<(), Error> {
+fn save_assets(folder: &Path, listing: &mut Listing) -> Result<(), Error> {
     let folder = folder.join(assets::FOLDER);
     remove(&folder)?;
     create_folder(&folder)?;
@@ -80,35 +98,54 @@ fn save_assets(folder: &Path) -> Result<(), Error> {
         let is_script = asset.name.ends_with(".sh");
         let mode = if is_script { 0o755 } else { 0o644 };
         files::write(&folder.join(asset.name), asset.text, mode)?;
+        listing.add_text(&Path::new(assets::FOLDER).join(asset.name), asset.text)?;
     }
     Ok(())
 }
 
-fn save_overlay(source: Option<&Path>, target: &Path) -> Result<(), Error> {
+/// The inner result is that of reading an overlay that stays where it is.
+fn save_overlay(
+    source: Option<&Path>,
+    folder: &Path,
+    listing: &mut Listing,
+) -> Result<Result<(), Error>, Error> {
+    let (name, target) = (Path::new(OVERLAY), folder.join(OVERLAY));
     match source {
         // The profile was opened from this folder.
-        Some(source) if is_same(source, target) => Ok(()),
-        Some(source) => {
-            remove(target)?;
-            copy_folder(source, target).map_err(Error::file(source))
+        Some(source) if is_same(source, &target) => {
+            return Ok(listing.add_folder(name, &target, None));
         }
-        None => remove(target),
+        Some(source) => {
+            remove(&target)?;
+            listing.add_folder(name, source, Some(&target))?;
+        }
+        None => remove(&target)?,
     }
+    Ok(Ok(()))
 }
 
-fn save_hook(source: Option<&Path>, target: &Path) -> Result<(), Error> {
+/// The inner result is that of reading a hook that stays where it is.
+fn save_hook(
+    source: Option<&Path>,
+    folder: &Path,
+    listing: &mut Listing,
+) -> Result<Result<(), Error>, Error> {
+    let (name, target) = (Path::new(HOOK), folder.join(HOOK));
     match source {
-        Some(source) if is_same(source, target) => Ok(()),
+        Some(source) if is_same(source, &target) => {
+            return Ok(listing.add_file(name, &target, None).map(drop));
+        }
         Some(source) => {
             if let Some(folder) = target.parent() {
                 create_folder(folder)?;
             }
-            fs::copy(source, target).map_err(Error::file(source))?;
+            listing.add_file(name, source, Some(&target))?;
             let permissions = Permissions::from_mode(0o755);
-            fs::set_permissions(target, permissions).map_err(Error::file(target))
+            fs::set_permissions(&target, permissions).map_err(Error::file(&target))?;
         }
-        None => remove(target),
+        None => remove(&target)?,
     }
+    Ok(Ok(()))
 }
 
 fn create_folder(path: &Path) -> Result<(), Error> {
@@ -127,22 +164,4 @@ fn remove(path: &Path) -> Result<(), Error> {
         Err(error) => Err(error),
     };
     result.map_err(Error::file(path))
-}
-
-fn copy_folder(source: &Path, target: &Path) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-    fs::set_permissions(target, fs::metadata(source)?.permissions())?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let (from, to) = (entry.path(), target.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            symlink(fs::read_link(&from)?, &to)?;
-        } else if kind.is_dir() {
-            copy_folder(&from, &to)?;
-        } else {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }

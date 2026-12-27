@@ -88,7 +88,6 @@ fn header(profile: &Profile, duties: &[Duty], label: &str) -> String {
     let password = live.root_password.as_deref();
     for (variable, value) in [
         ("ARCH", Some(profile.arch.id())),
-        ("ISO_NAME", Some(&*profile.name)),
         ("LABEL", Some(label)),
         ("MENU_TITLE", Some(&*menu_title(&profile.name))),
         ("LIVE_USER", Some(&live.user)),

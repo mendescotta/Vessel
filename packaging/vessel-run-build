@@ -1,12 +1,93 @@
 #!/bin/sh
+# Runs the build.sh of a folder that Vessel has saved, as root.
+#
+# Other programs of the user can write to that folder at any time. So nothing in it is run:
+# the script and its files are copied to a folder of root, the copy has to match the checksum
+# that Vessel made while it saved the folder, and the copy is run. Its scratch
+# files stay with it. Only the user's own rights are used to put the images into the folder.
 set -eu
+umask 022
+export LC_ALL=C
 
-[ "$#" -eq 1 ] || { echo "usage: vessel-run-build <output folder>" >&2; exit 2; }
-outdir="$1"
+MAX_BYTES=8589934592
+# shellcheck disable=SC2016 # another shell expands it
+SAVE='cat > "$1.part" && mv -fT "$1.part" "$1" || { rm -f "$1.part"; exit 1; }'
 
-[ -d "$outdir" ] || { echo "vessel: not a folder: $outdir" >&2; exit 2; }
-[ -f "$outdir/profile.toml" ] || { echo "vessel: $outdir has no profile.toml (not a vessel output folder)" >&2; exit 2; }
-[ -f "$outdir/build.sh" ] && [ -x "$outdir/build.sh" ] || { echo "vessel: $outdir/build.sh missing or not executable" >&2; exit 2; }
+die() { echo "vessel: $*" >&2; exit 1; }
 
-cd "$outdir"
-exec ./build.sh
+as_user() {
+	if [ "$(id -u)" -eq 0 ]; then
+		setpriv --reuid "$PKEXEC_UID" --regid "$group" --init-groups "$@"
+	else
+		"$@"
+	fi
+}
+
+# What src/checksum.rs makes the checksum of. Names may contain anything but NUL.
+list() {
+	if [ -d overlay ]; then
+		find overlay -printf '%y %m %p//%l\0' | sort -z
+	fi
+	find . -type f -print0 | sort -z | xargs -0 -r sha256sum -z --
+}
+
+clean_up() {
+	# A build that was killed leaves /proc, /sys and /dev mounted in its scratch folder.
+	if grep -qF " $private/" /proc/self/mounts; then
+		echo "vessel: something is still mounted under $private; unmount it and remove the folder" >&2
+	else
+		rm -rf --one-file-system -- "$trash"
+	fi
+}
+
+[ "$#" -eq 2 ] || { echo "usage: run-build <output folder> <checksum>" >&2; exit 2; }
+folder=$1
+checksum=$2
+case "$folder" in
+	/*) ;;
+	*) die "not an absolute path: $folder" ;;
+esac
+[ -d "$folder" ] || die "not a folder: $folder"
+[ -f "$folder/build.sh" ] || die "$folder has no build.sh"
+if [ "$(id -u)" -eq 0 ]; then
+	[ -n "${PKEXEC_UID:-}" ] || die "start this with pkexec, or run build.sh with sudo"
+	group=$(id -g "+$PKEXEC_UID")
+fi
+cd /
+# Better now than after the build.
+as_user sh -c 'mkdir -p -- "$1" && [ -w "$1" ]' sh "$folder/out" ||
+	die "you can't write to $folder/out; if an earlier build made it as root, change its owner"
+
+private=$(mktemp -d "${TMPDIR:-/var/tmp}/vessel-build.XXXXXX")
+trash=$private
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+
+set -- build.sh vmklive
+for name in hooks/post_rootfs.sh overlay; do
+	if [ -e "$folder/$name" ] || [ -L "$folder/$name" ]; then
+		set -- "$@" "$name"
+	fi
+done
+# Tar neither follows links nor opens devices and pipes. A file that it could not read is
+# missing in the copy, which the checksum shows.
+tar -C "$folder" -c -- "$@" | head -c "$MAX_BYTES" | tar -C "$private" -xp --no-same-owner ||
+	die "couldn't copy $folder to $private (at most $((MAX_BYTES >> 30)) GiB)"
+# The script follows links outside the overlay, back into a folder of the user.
+odd=$(cd "$private" && find . -path ./overlay -type d -prune -o ! -type d ! -type f -print)
+[ -z "$odd" ] || die "not a file or folder in $folder: $odd"
+found=$(cd "$private" && list | sha256sum)
+[ "${found%% *}" = "$checksum" ] ||
+	die "the files in $folder are not those that Vessel saved; nothing was run. Save again"
+
+(cd "$private" && exec bash ./build.sh) || die "build.sh failed with status $?"
+
+for image in "$private"/out/*; do
+	[ -f "$image" ] || continue
+	target=$folder/out/${image##*/}
+	if ! as_user sh -c "$SAVE" sh "$target" < "$image"; then
+		trash=$private/work
+		die "couldn't write $target; the image is still in $private/out"
+	fi
+	echo "vessel: saved $target"
+done

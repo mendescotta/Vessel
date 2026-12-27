@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-/// Checks the folder and runs its script. The policy of polkit names this path.
+/// Checks a copy of the folder and runs its script. The policy of polkit names this path.
 const LAUNCHER: &str = "/usr/libexec/vessel/run-build";
 /// What pkexec returns if the user is not authorized or the launcher is missing.
 const NOT_AUTHORIZED: [i32; 2] = [126, 127];
@@ -25,8 +25,9 @@ struct OutputPage {
     status: gtk::Label,
     log: gtk::TextView,
     chosen: RefCell<Option<PathBuf>>,
-    /// The folder with the script of the profile as it is now.
-    saved: RefCell<Option<PathBuf>>,
+    /// The folder with the script of the profile as it is now, and the checksum of what was
+    /// saved there.
+    saved: RefCell<Option<(PathBuf, String)>>,
 }
 
 pub(super) fn build(editor: &Rc<Editor>) -> gtk::Widget {
@@ -55,8 +56,7 @@ pub(super) fn build(editor: &Rc<Editor>) -> gtk::Widget {
     // The listener keeps the page.
     editor.follow(move |_, _| {
         page.show_folder();
-        page.saved.take();
-        page.run.set_sensitive(false);
+        page.forget_saved();
     });
     toasts.upcast()
 }
@@ -66,7 +66,8 @@ impl OutputPage {
         let page = new_page(
             "Output & build",
             "Save writes profile.toml, build.sh and its helper files to a folder you can keep, \
-             copy or run later with `sudo ./build.sh`. Build now runs it here.",
+             copy or run later with `sudo ./build.sh`. Build now runs a private copy in /var/tmp \
+             and puts the ISO into the folder.",
         );
         self.toasts.set_child(Some(&page));
 
@@ -81,6 +82,7 @@ impl OutputPage {
                 if let Some(page) = weak.upgrade() {
                     page.chosen.replace(Some(path));
                     page.show_folder();
+                    page.forget_saved();
                 }
             });
         });
@@ -135,6 +137,12 @@ impl OutputPage {
         self.folder.set_subtitle(&folder.to_string_lossy());
     }
 
+    /// What was saved is not what the page shows any more.
+    fn forget_saved(&self) {
+        self.saved.take();
+        self.run.set_sensitive(false);
+    }
+
     fn save(&self) {
         let current = self.editor.current();
         let Some(valid) = current.valid() else {
@@ -142,11 +150,17 @@ impl OutputPage {
             return;
         };
         let folder = self.target();
+        self.forget_saved();
         match output::save(valid, &folder, &voidlab()) {
-            Ok(script) => {
-                self.toast(&format!("Saved {}", script.display()));
-                self.saved.replace(Some(folder));
-                self.run.set_sensitive(true);
+            Ok(saved) => {
+                self.toast(&format!("Saved {}", saved.script.display()));
+                match saved.checksum {
+                    Ok(checksum) => {
+                        self.saved.replace(Some((folder, checksum)));
+                        self.run.set_sensitive(true);
+                    }
+                    Err(error) => self.toast(&format!("Build now can't use it: {error}")),
+                }
             }
             Err(error) => {
                 let folder = folder.display();
@@ -161,7 +175,7 @@ impl OutputPage {
     }
 
     fn start_build(self: &Rc<Self>) {
-        let Some(folder) = self.saved.borrow().clone() else {
+        let Some((folder, checksum)) = self.saved.borrow().clone() else {
             return;
         };
         self.run.set_sensitive(false);
@@ -170,7 +184,7 @@ impl OutputPage {
         self.log.buffer().set_text("");
 
         let mut command = Command::new("pkexec");
-        command.arg(LAUNCHER).arg(&folder);
+        command.arg(LAUNCHER).arg(&folder).arg(checksum);
         let (sender, lines) = async_channel::unbounded();
         let build = gio::spawn_blocking(move || {
             build::run(command, |line| {

@@ -38,5 +38,5 @@ pub fn run(arguments: &[OsString]) -> Option<u8> {
 fn generate(profile: &OsStr, folder: &OsStr) -> Result<PathBuf, Error> {
     let checked = files::check(files::load(profile.as_ref())?);
     let valid = checked.valid().ok_or_else(|| Error::invalid(&checked))?;
-    output::save(valid, folder.as_ref(), &voidlab())
+    Ok(output::save(valid, folder.as_ref(), &voidlab())?.script)
 }

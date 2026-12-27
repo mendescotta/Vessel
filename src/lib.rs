@@ -3,6 +3,7 @@
 
 mod assets;
 pub mod build;
+pub mod checksum;
 pub mod cli;
 pub mod editor;
 pub mod error;
